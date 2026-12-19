@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>local-s3</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d5d9df, #3a4049); --soft: light-dark(#f4f6f8, #1d2126);
+          --text: light-dark(#1b1f24, #e6e9ed); --dim: light-dark(#59626e, #a0a9b5); --accent: light-dark(#0b5cad, #7db8f5); }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--text); background: light-dark(#fff, #14171a); }
+  [hidden] { display: none !important; }
+  button, input { font: inherit; color: inherit; padding: .4rem .75rem; border: 1px solid var(--line); border-radius: 6px; background: transparent; max-width: 100%; }
+  button { cursor: pointer; }
+  button:hover { background: var(--soft); }
+  button.link { border: 0; padding: .2rem .3rem; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #login { max-width: 24rem; margin: 12vh auto; padding: 0 1rem; display: grid; gap: .75rem; }
+  #login label { display: grid; gap: .25rem; }
+  #app { display: grid; grid-template-columns: 15rem 1fr; min-height: 100vh; }
+  nav { padding: 1rem; border-right: 1px solid var(--line); background: var(--soft); min-width: 0; }
+  nav h1 { font-size: 1.1rem; margin: 0 0 1rem; }
+  nav ul { list-style: none; margin: 0 0 1rem; padding: 0; }
+  nav [aria-current] { font-weight: 600; }
+  nav form { display: grid; gap: .5rem; }
+  main { padding: 1rem 1.5rem; min-width: 0; }
+  main.drop { outline: 3px dashed var(--accent); outline-offset: -8px; }
+  .bar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-bottom: 1rem; }
+  #path { flex: 1 1 14rem; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: .35rem .5rem; border-bottom: 1px solid var(--line); text-align: left; }
+  td:first-child { overflow-wrap: anywhere; }
+  th { color: var(--dim); font-weight: 500; }
+  td.n { white-space: nowrap; }
+  #status { min-height: 1.5rem; color: var(--dim); overflow-wrap: anywhere; }
+  #status.bad, #login-error { color: light-dark(#b3261e, #ff9a91); }
+  .sharelink { border: 1px solid var(--line); border-radius: 6px; padding: .75rem; margin: .5rem 0; overflow-wrap: anywhere; }
+  .sharelink a { color: var(--accent); }
+  dialog { color: var(--text); background: light-dark(#fff, #1d2126); border: 1px solid var(--line); border-radius: 8px; max-width: 22rem; text-align: center; }
+  dialog svg { width: 100%; max-width: 17rem; background: #fff; }
+  #account { display: grid; gap: .5rem; margin-top: 1.5rem; }
+  @media (max-width: 45rem) { #app { grid-template-columns: 1fr; } nav { border: 0; } .when { display: none; } td.n { white-space: normal; } }
+</style>
+</head>
+<body>
+<form id="login">
+  <h1>local-s3</h1>
+  <div>Sign in with the two keys shown by <code>python locals3.py info</code>.</div>
+  <label>Access key <input id="access" autocomplete="username" required></label>
+  <label>Secret key <input id="secret" type="password" autocomplete="current-password" required></label>
+  <button>Sign in</button>
+  <div id="login-error" role="alert"></div>
+</form>
+<div id="app" hidden>
+  <nav>
+    <h1>local-s3</h1>
+    <ul id="buckets"></ul>
+    <form id="new-bucket">
+      <input id="bucket-name" aria-label="New bucket name" placeholder="new-bucket" required>
+      <button>Create bucket</button>
+    </form>
+    <div id="account">
+      <button id="phone">Open on phone</button>
+      <button id="sign-out">Sign out</button>
+    </div>
+  </nav>
+  <main>
+    <div class="bar" id="tools" hidden>
+      <div id="path"></div>
+      <button id="pick-files">Upload files</button>
+      <button id="pick-folder">Upload folder</button>
+      <input type="file" id="files" multiple hidden>
+      <input type="file" id="folder" webkitdirectory hidden>
+    </div>
+    <div id="status" role="status">Choose or create a bucket.</div>
+    <div id="share" class="sharelink" hidden>
+      <a id="share-url" target="_blank" rel="noreferrer"></a>
+      <div id="share-note"></div>
+      <button id="share-copy">Copy</button>
+    </div>
+    <table id="list" hidden>
+      <thead><tr><th>Name</th><th>Size</th><th class="when">Modified</th><th>Actions</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <button id="more" hidden>Show more</button>
+  </main>
+</div>
+<dialog id="pairing" aria-labelledby="pair-title">
+  <h2 id="pair-title">Scan with your phone</h2>
+  <svg id="pair-code" role="img" aria-label="QR code that signs in a phone"></svg>
+  <p id="pair-address"></p>
+  <p>Use the same Wi-Fi. The code signs in one device, for 24 hours, and expires in 2 minutes.</p>
+  <div class="bar">
+    <button id="pair-other">Address not found? Try another</button>
+    <button id="pair-close">Close</button>
+  </div>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let bucket = "", prefix = "", next = null, uploading = false, view = 0;
+
+function el(tag, text, click) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (click) { e.type = "button"; e.className = "link"; e.onclick = () => click().catch(fail); }
+  return e;
+}
+function say(text, bad = false) { $("status").textContent = text; $("status").className = bad ? "bad" : ""; }
+function fail(e) { say(e.message, true); }
+function signOut() { $("app").hidden = true; $("login").hidden = false; if ($("pairing").open) $("pairing").close(); }
+async function api(method, path, query = {}, body) {
+  const r = await fetch("/api/" + path + "?" + new URLSearchParams(query).toString().replaceAll("+", "%20"), {
+    method, headers: { "X-Local-S3": "1" }, body: body && JSON.stringify(body) });
+  const data = await r.json();
+  if (r.status === 401) signOut();
+  if (!r.ok) throw new Error(data.error);
+  return data;
+}
+function bytes(n) {
+  for (const unit of ["B", "KiB", "MiB", "GiB"]) {
+    if (n < 1024) return (unit === "B" ? n : n.toFixed(1)) + " " + unit;
+    n /= 1024;
+  }
+  return n.toFixed(1) + " TiB";
+}
+
+async function showBuckets() {
+  const names = await api("GET", "buckets");
+  $("login").hidden = true; $("app").hidden = false;
+  $("buckets").replaceChildren(...names.map(name => {
+    const li = el("li"), b = el("button", name, () => openAt(name, ""));
+    if (name === bucket) b.setAttribute("aria-current", "true");
+    li.append(b);
+    return li;
+  }));
+}
+async function openAt(name, at) {
+  bucket = name; prefix = at; next = null;
+  const mine = ++view;
+  const path = [el("button", name, () => openAt(name, ""))];
+  let soFar = "";
+  for (const part of at.split("/").slice(0, -1)) {
+    soFar += part + "/";
+    const here = soFar;
+    path.push("/", el("button", part || "(empty)", () => openAt(name, here)));
+  }
+  $("path").replaceChildren(...path);
+  $("share").hidden = true;
+  $("tools").hidden = false; $("rows").replaceChildren(); $("list").hidden = true; $("more").hidden = true;
+  if (!uploading) say("");
+  await Promise.all([showBuckets(), more(mine)]);
+}
+async function more(mine = view) {
+  const page = await api("GET", "list", { bucket, prefix, ...(next && { after: next }) });
+  if (mine !== view) return;  // the user has moved on
+  next = page.next;
+  for (const f of page.folders) {
+    const tr = el("tr"), td = el("td"), when = el("td");
+    td.append(el("button", f.slice(prefix.length), () => openAt(bucket, f)));
+    when.className = "when";
+    tr.append(td, el("td"), when, el("td"));
+    $("rows").append(tr);
+  }
+  for (const f of page.files) {
+    const tr = el("tr"), name = f.key.slice(prefix.length) || f.key, actions = el("td"), at = bucket;
+    const remove = el("button", "Delete", async () => {
+      if (remove.textContent === "Delete") {
+        remove.textContent = "Confirm delete";
+        setTimeout(() => { remove.textContent = "Delete"; }, 4000);
+        return;
+      }
+      await api("POST", "delete", {}, { bucket: at, key: f.key });
+      tr.remove(); say("Deleted " + name);
+    });
+    actions.append(
+      el("button", "Download", async () => {
+        location.href = (await api("GET", "download", { bucket: at, key: f.key })).url;
+      }),
+      el("button", "New link", async () => {
+        const { url, expires } = await api("POST", "link", {}, { bucket: at, key: f.key });
+        $("share-url").href = $("share-url").textContent = url;
+        $("share-note").textContent = `Opens ${name} until ${new Date(expires).toLocaleTimeString()}. `
+          + "Any earlier link to this file has stopped working.";
+        $("share").hidden = false;
+        await copyLink();
+      }), remove);
+    const when = el("td", new Date(f.modified).toLocaleString()), size = el("td", bytes(f.size));
+    when.className = "when n"; size.className = actions.className = "n";
+    tr.append(el("td", name), size, when, actions);
+    $("rows").append(tr);
+  }
+  $("list").hidden = !$("rows").children.length; $("more").hidden = !next;
+  if ($("list").hidden && !uploading) say("Nothing here yet. Upload files, or drop them on this page.");
+}
+
+async function copyLink() {
+  const url = $("share-url").textContent;
+  let copied = false;
+  try { await navigator.clipboard.writeText(url); copied = true; }
+  catch {  // browsers offer the clipboard API only on https and localhost
+    const box = document.createElement("textarea");
+    box.value = url; document.body.append(box); box.select();
+    copied = document.execCommand("copy");
+    box.remove();
+  }
+  say(copied ? "Link copied" : "Press and hold the link to copy it");
+}
+
+let codes = [], shown = 0, pairTimer;
+function showCode() {
+  const { address, size, path } = codes[shown], p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", path); p.setAttribute("fill", "#000");
+  $("pair-code").setAttribute("viewBox", `-4 -4 ${size + 8} ${size + 8}`);
+  $("pair-code").setAttribute("shape-rendering", "crispEdges");
+  $("pair-code").replaceChildren(p);
+  $("pair-address").textContent = address;
+  $("pair-other").hidden = codes.length < 2;
+}
+
+function send(to, key, file, progress) {
+  return new Promise((done, stop) => {
+    const x = new XMLHttpRequest();  // fetch can't report upload progress
+    x.open("PUT", `/api/upload?bucket=${encodeURIComponent(to)}&key=${encodeURIComponent(key)}`);
+    x.setRequestHeader("X-Local-S3", "1");
+    x.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    x.upload.onprogress = e => progress(e.loaded);
+    x.onerror = () => stop(new Error("Upload of " + file.name + " failed: the connection was lost"));
+    x.onload = () => {
+      if (x.status === 200) return done();
+      if (x.status === 401) signOut();
+      let why = x.statusText;
+      try { why = JSON.parse(x.responseText).error; } catch {}
+      stop(new Error("Upload of " + file.name + " failed: " + why));
+    };
+    x.send(file);
+  });
+}
+async function upload(files) {  // files: [{file, path}]
+  if (!files.length || !bucket) return;
+  if (uploading) throw new Error("Wait for the current upload to finish");
+  uploading = true;
+  const to = bucket, into = prefix;
+  try {
+    for (const [i, { file, path }] of files.entries()) {
+      const show = sent => say(`Uploading ${i + 1} of ${files.length}: ${path} (${bytes(sent)} of ${bytes(file.size)})`);
+      show(0);
+      await send(to, into + path, file, show);
+    }
+    if (bucket === to && prefix === into) await openAt(to, into);
+    say(`Uploaded ${files.length} ${files.length === 1 ? "file" : "files"}`);
+  } finally { uploading = false; }
+}
+async function dropped(entry) {
+  if (entry.isFile) {
+    const file = await new Promise((ok, no) => entry.file(ok, no));
+    return [{ file, path: entry.fullPath.slice(1) }];
+  }
+  const reader = entry.createReader(), found = [];
+  for (;;) {  // returns at most 100 entries at a time
+    const some = await new Promise((ok, no) => reader.readEntries(ok, no));
+    if (!some.length) return found;
+    for (const e of some) found.push(...await dropped(e));
+  }
+}
+
+$("login").onsubmit = async e => {
+  e.preventDefault();
+  $("login-error").textContent = "";
+  try {
+    await api("POST", "login", {}, { access_key: $("access").value, secret_key: $("secret").value });
+    $("secret").value = "";
+    await showBuckets();
+  } catch (err) { $("login-error").textContent = err.message; }
+};
+$("new-bucket").onsubmit = async e => {
+  e.preventDefault();
+  const name = $("bucket-name").value.trim();
+  try { await api("POST", "buckets", {}, { name }); $("bucket-name").value = ""; await openAt(name, ""); } catch (err) { fail(err); }
+};
+for (const [button, input] of [["pick-files", "files"], ["pick-folder", "folder"]]) {
+  $(button).onclick = () => $(input).click();
+  $(input).onchange = () => {
+    const files = [...$(input).files].map(file => ({ file, path: file.webkitRelativePath || file.name }));
+    $(input).value = "";
+    upload(files).catch(fail);
+  };
+}
+$("more").onclick = () => more().catch(fail);
+const main = document.querySelector("main");
+addEventListener("dragover", e => { e.preventDefault(); main.classList.toggle("drop", !!bucket); });
+addEventListener("dragleave", e => { if (!e.relatedTarget) main.classList.remove("drop"); });
+addEventListener("drop", async e => {
+  e.preventDefault(); main.classList.remove("drop");
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry()).filter(Boolean);
+  try { await upload((await Promise.all(entries.map(dropped))).flat()); } catch (err) { fail(err); }
+});
+$("share-copy").onclick = () => copyLink();
+$("phone").onclick = async () => {
+  try {
+    const { codes: fresh, seconds } = await api("POST", "pairing");
+    codes = fresh; shown = 0; showCode();
+    $("pairing").showModal();
+    clearTimeout(pairTimer);
+    pairTimer = setTimeout(() => $("pairing").close(), seconds * 1000);
+  } catch (e) { fail(e); }
+};
+$("pair-other").onclick = () => { shown = (shown + 1) % codes.length; showCode(); };
+$("pair-close").onclick = () => $("pairing").close();
+$("sign-out").onclick = () => api("POST", "logout").then(signOut, fail);
+async function start() {
+  const code = new URLSearchParams(location.hash.slice(1)).get("pair");
+  if (code) {
+    history.replaceState(null, "", "/");
+    try { await api("POST", "pair", {}, { code }); }
+    catch (e) { $("login-error").textContent = e.message; }
+  }
+  try { await showBuckets(); } catch { signOut(); }
+}
+addEventListener("hashchange", start);
+start();
+</script>
+</body>
+</html>
