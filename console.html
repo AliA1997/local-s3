@@ -90,7 +90,7 @@
   <h2 id="pair-title">Scan with your phone</h2>
   <svg id="pair-code" role="img" aria-label="QR code that signs in a phone"></svg>
   <p id="pair-address"></p>
-  <p>Use the same Wi-Fi. The code signs in one device, for 24 hours, and expires in 2 minutes.</p>
+  <p><span id="pair-wifi">Use the same Wi-Fi. </span>The code signs in one device, for 24 hours, and expires in 2 minutes.</p>
   <div class="bar">
     <button id="pair-other">Address not found? Try another</button>
     <button id="pair-close">Close</button>
@@ -216,6 +216,7 @@ function showCode() {
   $("pair-code").setAttribute("shape-rendering", "crispEdges");
   $("pair-code").replaceChildren(p);
   $("pair-address").textContent = address;
+  $("pair-wifi").hidden = address.startsWith("https:");  // reachable from anywhere
   $("pair-other").hidden = codes.length < 2;
 }
 
@@ -230,7 +231,7 @@ function send(to, key, file, progress) {
     x.onload = () => {
       if (x.status === 200) return done();
       if (x.status === 401) signOut();
-      let why = x.statusText;
+      let why = x.status === 413 ? "it is too big for the public address. Upload it from home" : x.statusText;
       try { why = JSON.parse(x.responseText).error; } catch {}
       stop(new Error("Upload of " + file.name + " failed: " + why));
     };

@@ -19,11 +19,13 @@ import pytest
 from botocore.exceptions import ClientError
 
 import lan
+import links
 import locals3
 import qr
 import server as s3_server
 import sigv4
 import store as store_module
+import tunnel
 from vault import connect
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,7 +58,8 @@ def test_data_survives_a_killed_server(own_server):
     def spawn():
         p = subprocess.Popen([sys.executable, str(ROOT / "locals3.py"), "serve"], stdout=subprocess.PIPE,
                              text=True, env=os.environ | {"LOCALS3_HOME": str(home)})
-        assert "S3 endpoint" in p.stdout.readline()
+        if not any("S3 endpoint" in line for line in p.stdout):  # may follow a notice about port 80
+            pytest.fail("the server stopped before it was ready")
         return p
 
     def query(sql):
@@ -270,7 +273,8 @@ def test_console(s3, bucket, server):
     call("PUT", f"upload?bucket={bucket}&key=d/%C3%A9%20%2B.txt", b"hi")
     assert s3.get_object(Bucket=bucket, Key="d/é +.txt")["Body"].read() == b"hi"
     assert call("GET", f"list?bucket={bucket}")["folders"] == ["d/"]
-    with urllib.request.urlopen(call("GET", f"download?bucket={bucket}&key=d/%C3%A9%20%2B.txt")["url"]) as f:
+    path = call("GET", f"download?bucket={bucket}&key=d/%C3%A9%20%2B.txt")["url"]
+    with urllib.request.urlopen(s3_server.urls(server, "127.0.0.1")[1].rstrip("/") + path) as f:
         assert f.read() == b"hi" and f.headers["Content-Disposition"].startswith("attachment")
     call("POST", "delete", {"bucket": bucket, "key": "d/é +.txt"})
     assert call("GET", f"list?bucket={bucket}")["folders"] == []
@@ -292,7 +296,6 @@ def test_new_link_voids_the_old_one(s3, bucket, server):
             return f.read()
 
     other, first = new("b.png"), new("a.png")
-    assert "X-Amz-Expires=1800&" in first
     assert get(first) == get(first) == b"a.png"
     second = new("a.png")
     refused(403, get, first)
@@ -303,9 +306,117 @@ def test_new_link_voids_the_old_one(s3, bucket, server):
     fourth = new("a.png")
     refused(403, get, third)
     assert get(fourth) == b"a.png"
-    link_id = dict(sigv4.parse_query(first.partition("?")[2]))["x-local-link"]
-    refused(403, get, first.replace(f"x-local-link={link_id}&", ""))  # can't be stripped off
     refused(404, call, "POST", "link", {"bucket": bucket, "key": "none"})
+
+
+def test_sealed_link_hides_and_protects_everything(s3, bucket, server):
+    s3.put_object(Bucket=bucket, Key="tax/2026.html", Body=b"<script>1</script>", ContentType="text/html",
+                  Metadata={"owner": "me"})
+    s3.put_object(Bucket=bucket, Key="a.pdf", Body=b"%PDF", ContentType="application/pdf")
+    url = locals3.share(server, bucket, "tax/2026.html", 0.5)
+    base, token = url.split("/s/")
+    raw = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    for secret in (bucket, "tax", server["access_key"]):
+        assert secret not in url and secret.encode() not in raw
+
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=1-6"})) as f:
+        assert f.status == 206 and f.read() == b"script"
+        assert f.headers["Content-Security-Policy"] == "sandbox"  # it shares the console's address
+        assert f.headers["X-Content-Type-Options"] == "nosniff" and "no-store" in f.headers["Cache-Control"]
+        assert not [h for h in f.headers if h.lower().startswith("x-amz-")]
+    with urllib.request.urlopen(locals3.share(server, bucket, "a.pdf", 0.5)) as f:
+        assert "Content-Security-Policy" not in f.headers
+
+    for i in range(len(raw)):  # no bit of it can be changed
+        changed = raw[:i] + bytes([raw[i] ^ 1]) + raw[i + 1:]
+        with pytest.raises(store_module.S3Error):
+            links.unseal(server, "/s/" + base64.urlsafe_b64encode(changed).decode().rstrip("="))
+    other = links.seal(server | {"secret_key": "x" * 43}, bucket, "a.pdf", 60)
+    late = links.seal(server, bucket, "a.pdf", -1)
+    for path in (other, late, "/s/", "/s/x", "/s/%C3%A9", "/s/" + "A" * 200):
+        refused(403, urllib.request.urlopen, base + path)
+    refused(404, urllib.request.urlopen, urllib.request.Request(url, b"x", method="PUT"))  # read only
+    assert links.seal(server, "b", "k", 60) != links.seal(server, "b", "k", 60)
+
+
+def test_public_address(own_server):
+    home, config = own_server
+    port, origin = int(config["endpoint"].rsplit(":", 1)[1]), "https://qamar-s3.example.ts.net"
+    with s3_server.running(home, config, origin=origin) as public:
+        assert public == [origin + "/"]
+        s3 = connect(config)
+        s3.create_bucket(Bucket="bucket")
+        s3.put_object(Bucket="bucket", Key="k", Body=b"hi")
+        door = f"http://127.0.0.1:{port + 2}"  # where the tunnel comes in
+        login = urllib.request.Request(door + "/api/login", json.dumps(config).encode(), {"X-Local-S3": "1"})
+        with urllib.request.urlopen(login) as f:
+            assert "; Secure" in f.headers["Set-Cookie"] and "Strict-Transport-Security" in f.headers
+        link = locals3.share(config, "bucket", "k", 0.5)
+        assert link.startswith(origin + "/s/")
+        with urllib.request.urlopen(link.replace(origin, door)) as f:
+            assert f.read() == b"hi"
+        link = sign_in(config)("POST", "link", {"bucket": "bucket", "key": "k"})["url"]
+        assert link.startswith(origin + "/s/")
+        assert sign_in(config)("POST", "pairing")["codes"][0]["address"] == origin + "/"
+        refused(404, urllib.request.urlopen, sigv4.presign(config, f"127.0.0.1:{port + 2}", "bucket", "k", 60))
+    with pytest.raises(RuntimeError, match="too short"):
+        with s3_server.running(home, config | {"secret_key": "short"}, origin=origin):
+            pass
+
+
+def test_public_option():
+    assert locals3.public_address("https://Files.example.com/") == "https://files.example.com"
+    for text in ("http://files.example.com", "https://a.b/path", "https://a.b:8443", "files.example.com"):
+        with pytest.raises(locals3.argparse.ArgumentTypeError):
+            locals3.public_address(text)
+
+
+def test_tunnels(monkeypatch, tmp_path):
+    monkeypatch.setattr(tunnel, "program", lambda name, *_: name)
+    monkeypatch.setattr(tunnel.Path, "home", lambda: tmp_path)
+    with pytest.raises(RuntimeError, match="route dns qamar-s3 s3.example.com"):  # says how to set it up
+        tunnel.cloudflare("https://s3.example.com", 9002)
+
+    def python(code):
+        return subprocess.Popen([sys.executable, "-c", code], stderr=subprocess.PIPE, text=True)
+
+    # The temporary address is read from the log; failing to get one is an error.
+    log = "import sys, time; print('INF https://api.trycloudflare.com\\nINF | https://a-b.trycloudflare.com |', " \
+          "file=sys.stderr, flush=True); time.sleep(60)"
+    monkeypatch.setattr(tunnel.TemporaryTunnel, "start", lambda self: vars(self).update(process=python(log)))
+    temporary = tunnel.cloudflare("", 9002)
+    assert temporary.origin == "https://a-b.trycloudflare.com"
+    temporary.check()
+    temporary.close()
+    with pytest.raises(RuntimeError, match="address with it"):
+        temporary.check()
+    monkeypatch.setattr(tunnel.TemporaryTunnel, "start", lambda self: vars(self).update(process=python("pass")))
+    with pytest.raises(RuntimeError, match="no temporary address"):
+        tunnel.cloudflare("", 9002)
+
+    monkeypatch.setattr(tunnel.Tunnel, "start",
+                        lambda self: vars(self).update(process=python("pass"), began=time.monotonic()))
+    (tmp_path / ".cloudflared").mkdir()
+    (tmp_path / ".cloudflared" / "cert.pem").touch()
+    named = tunnel.cloudflare("https://s3.example.com", 9002)
+    assert named.origin == "https://s3.example.com" and named.command[-2:] == ["run", "qamar-s3"]
+    first = named.process
+    first.wait()
+    with pytest.raises(RuntimeError, match="could not start"):
+        named.check()
+    named.began -= 60  # it had worked for a while, so it is started again
+    named.check()
+    assert named.process is not first
+    named.close()
+
+    def status(value):
+        monkeypatch.setattr(tunnel.subprocess, "run",
+                            lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(value)))
+    status({"BackendState": "Running", "Self": {"DNSName": "qamar-s3.tail1.ts.net."}})
+    assert tunnel.tailscale(9002).origin == "https://qamar-s3.tail1.ts.net"
+    status({"BackendState": "NeedsLogin"})
+    with pytest.raises(RuntimeError, match="tailscale up"):
+        tunnel.tailscale(9002)
 
 
 def test_session_lasts_a_day_and_survives_a_restart(own_server):

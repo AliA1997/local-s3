@@ -1,2 +1,3 @@
 boto3>=1.45,<2
+cryptography>=46
 pytest

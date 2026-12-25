@@ -1,3 +1,4 @@
+import random
 import socket
 import sys
 from pathlib import Path
@@ -10,14 +11,15 @@ import server as s3_server  # noqa: E402
 
 
 def new_config(home):
-    """A config on two neighbouring free ports."""
+    """A config on three neighbouring free ports."""
     while True:
-        with socket.socket() as a, socket.socket() as b:
-            a.bind(("127.0.0.1", 0))
-            port = a.getsockname()[1]
+        with socket.socket() as a, socket.socket() as b, socket.socket() as c:
+            port = random.randrange(20000, 45000)  # random, so that test runs side by side don't meet
             try:
+                a.bind(("127.0.0.1", port))
                 b.bind(("127.0.0.1", port + 1))
-            except (OSError, OverflowError):
+                c.bind(("127.0.0.1", port + 2))
+            except OSError:
                 continue
         return s3_server.load_config(home, port)
 

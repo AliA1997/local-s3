@@ -202,6 +202,80 @@ class Handler(BaseHTTPRequestHandler):
         if data and self.command != "HEAD":
             self.wfile.write(data)
 
+    # -- sending an object ----------------------------------------------------
+
+    @staticmethod
+    def version_header(row) -> dict:
+        return {} if row["version_id"] == "null" else {"x-amz-version-id": row["version_id"]}
+
+    def send_object(self, version: str | None, adjust) -> None:
+        """Send self.bucket/self.key, with its response headers passed through adjust."""
+        with self.store.snapshot(self.db):
+            row = self.store.find(self.db, self.bucket, self.key, version)
+            etag, modified = f'"{row["etag"]}"', int(row["modified"])
+            headers = {"content-type": "binary/octet-stream", **json.loads(row["headers"])}
+            headers |= {"ETag": etag, "Last-Modified": formatdate(modified, usegmt=True),
+                        "Accept-Ranges": "bytes", **self.version_header(row)}
+            if row["lock_mode"]:
+                headers |= {"x-amz-object-lock-mode": row["lock_mode"],
+                            "x-amz-object-lock-retain-until-date": iso(row["lock_until"])}
+            if row["legal_hold"]:
+                headers["x-amz-object-lock-legal-hold"] = "ON"
+            headers = adjust(headers)
+
+            if status := self.check_conditions(etag, modified):
+                return self.reply(status, headers={k: headers[k] for k in ("ETag", "Last-Modified")})
+            start, length = 0, row["size"]
+            if span := self.byte_range(row["size"], etag):
+                start, length = span
+                headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{row['size']}"
+            pieces = self.store.read(self.db, row["seq"], start, length)
+            # Read the first piece before answering, so that damage found there is a clean error.
+            first = next(pieces, b"") if self.command == "GET" else b""
+            self.reply(206 if span else 200, first, headers, length)
+            if self.command == "GET":
+                for piece in pieces:
+                    self.wfile.write(piece)
+
+    def check_conditions(self, etag: str, modified: int) -> int | None:
+        def matches(value: str) -> bool:
+            return value.strip() == "*" or etag.strip('"') in [
+                v.strip().removeprefix("W/").strip('"') for v in value.split(",")]
+
+        def date(name: str):
+            try:
+                return parsedate_to_datetime(self.headers.get(name, "")).timestamp()
+            except (TypeError, ValueError):
+                return None
+
+        if "If-Match" in self.headers:
+            if not matches(self.headers["If-Match"]):
+                return 412
+        elif (t := date("If-Unmodified-Since")) is not None and modified > t:
+            return 412
+        if "If-None-Match" in self.headers:
+            if matches(self.headers["If-None-Match"]):
+                return 304
+        elif (t := date("If-Modified-Since")) is not None and modified <= t:
+            return 304
+        return None
+
+    def byte_range(self, size: int, etag: str) -> tuple[int, int] | None:
+        m = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", self.headers.get("Range", "").strip())
+        if not m or not (m[1] or m[2]) or self.headers.get("If-Range", etag) != etag:
+            return None
+        if m[1]:
+            start = int(m[1])
+            end = min(int(m[2]), size - 1) if m[2] else size - 1
+            if m[2] and int(m[2]) < start:
+                return None
+        else:
+            start, end = max(0, size - int(m[2])), size - 1
+        if start > end:
+            raise S3Error(416, "InvalidRange", "The requested range is not satisfiable",
+                          {"Content-Range": f"bytes */{size}"})
+        return start, end - start + 1
+
 
 class S3Handler(Handler):
     def send_error_body(self, e: S3Error) -> None:
@@ -315,7 +389,7 @@ class S3Handler(Handler):
         if len(key.encode()) > 1024:
             raise bad("The key is longer than 1024 bytes", "KeyTooLongError")
         self.bucket, self.key = bucket, key
-        # Signatures alone can't be withdrawn, so console links also carry a signed id to look up.
+        # Links from before sealed links (see links.py) carry a signed id, so that they can be replaced.
         if LINK_ID in self.query and not self.store.is_current_link(self.db, bucket, key, self.query[LINK_ID]):
             raise bad("This link was replaced by a newer one", "AccessDenied", 403)
         routes = OBJECT_ROUTES if key else BUCKET_ROUTES
@@ -521,10 +595,6 @@ class S3Handler(Handler):
             raise S3Error(501, "NotImplemented", "Only If-None-Match: * is supported for writes")
         return {"if_match": self.headers.get("If-Match"), "if_none_match": none == "*"}
 
-    @staticmethod
-    def version_header(row) -> dict:
-        return {} if row["version_id"] == "null" else {"x-amz-version-id": row["version_id"]}
-
     def put_object(self) -> None:
         if "x-amz-copy-source" in self.headers:
             return self.copy_object()
@@ -561,76 +631,14 @@ class S3Handler(Handler):
                    {"Content-Type": "application/xml", **self.version_header(row)})
 
     def get_object(self) -> None:
-        with self.store.snapshot(self.db):
-            row = self.store.find(self.db, self.bucket, self.key, self.query.get("versionId"))
-            etag, modified = f'"{row["etag"]}"', int(row["modified"])
-            headers = {"content-type": "binary/octet-stream", **json.loads(row["headers"])}
-            for q, value in self.query.items():
-                if q.startswith("response-"):
-                    name = q.removeprefix("response-")
-                    if name not in KEPT_HEADERS or re.search(r"[\x00-\x1f\x7f]", value):
-                        raise bad(f"bad {q}", "InvalidArgument")
-                    headers[name] = value.encode().decode("latin-1")
-            headers |= {"ETag": etag, "Last-Modified": formatdate(modified, usegmt=True),
-                        "Accept-Ranges": "bytes", **self.version_header(row)}
-            if row["lock_mode"]:
-                headers |= {"x-amz-object-lock-mode": row["lock_mode"],
-                            "x-amz-object-lock-retain-until-date": iso(row["lock_until"])}
-            if row["legal_hold"]:
-                headers["x-amz-object-lock-legal-hold"] = "ON"
-
-            if status := self.check_conditions(etag, modified):
-                return self.reply(status, headers={k: headers[k] for k in ("ETag", "Last-Modified")})
-            start, length = 0, row["size"]
-            if span := self.byte_range(row["size"], etag):
-                start, length = span
-                headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{row['size']}"
-            pieces = self.store.read(self.db, row["seq"], start, length)
-            # Read the first piece before answering, so that damage found there is a clean error.
-            first = next(pieces, b"") if self.command == "GET" else b""
-            self.reply(206 if span else 200, first, headers, length)
-            if self.command == "GET":
-                for piece in pieces:
-                    self.wfile.write(piece)
-
-    def check_conditions(self, etag: str, modified: int) -> int | None:
-        def matches(value: str) -> bool:
-            return value.strip() == "*" or etag.strip('"') in [
-                v.strip().removeprefix("W/").strip('"') for v in value.split(",")]
-
-        def date(name: str):
-            try:
-                return parsedate_to_datetime(self.headers.get(name, "")).timestamp()
-            except (TypeError, ValueError):
-                return None
-
-        if "If-Match" in self.headers:
-            if not matches(self.headers["If-Match"]):
-                return 412
-        elif (t := date("If-Unmodified-Since")) is not None and modified > t:
-            return 412
-        if "If-None-Match" in self.headers:
-            if matches(self.headers["If-None-Match"]):
-                return 304
-        elif (t := date("If-Modified-Since")) is not None and modified <= t:
-            return 304
-        return None
-
-    def byte_range(self, size: int, etag: str) -> tuple[int, int] | None:
-        m = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", self.headers.get("Range", "").strip())
-        if not m or not (m[1] or m[2]) or self.headers.get("If-Range", etag) != etag:
-            return None
-        if m[1]:
-            start = int(m[1])
-            end = min(int(m[2]), size - 1) if m[2] else size - 1
-            if m[2] and int(m[2]) < start:
-                return None
-        else:
-            start, end = max(0, size - int(m[2])), size - 1
-        if start > end:
-            raise S3Error(416, "InvalidRange", "The requested range is not satisfiable",
-                          {"Content-Range": f"bytes */{size}"})
-        return start, end - start + 1
+        overrides = {}
+        for q, value in self.query.items():
+            if q.startswith("response-"):
+                name = q.removeprefix("response-")
+                if name not in KEPT_HEADERS or re.search(r"[\x00-\x1f\x7f]", value):
+                    raise bad(f"bad {q}", "InvalidArgument")
+                overrides[name] = value.encode().decode("latin-1")
+        self.send_object(self.query.get("versionId"), lambda headers: headers | overrides)
 
     def delete_object(self) -> None:
         version, is_marker = self.store.delete(self.db, self.bucket, self.key,
@@ -691,8 +699,9 @@ class S3Handler(Handler):
 
     def new_link(self) -> None:
         """Not part of S3: start a new share link, voiding the object's earlier one."""
-        self.reply(200, self.store.new_link(self.db, self.bucket, self.key).encode(),
-                   {"Content-Type": "text/plain"})
+        link = self.store.new_link(self.db, self.bucket, self.key)
+        self.reply(200, json.dumps({"link": link, "origin": self.server.origin}).encode(),
+                   {"Content-Type": "application/json"})
 
     def list_parts(self) -> None:
         upload = self.query["uploadId"]
@@ -748,6 +757,8 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
     public = ()  # console addresses other devices can open, best first
+    origin = ""  # the https address on the internet, if there is one
+    https = False  # whether this server is the one behind that address
     # On Windows this option would let two servers share one port.
     allow_reuse_address = sys.platform != "win32"
 

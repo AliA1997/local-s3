@@ -1,4 +1,4 @@
-"""The web console: one static page and a small JSON API for it.
+"""The web console: one static page and a small JSON API for it. It also serves sealed links.
 
 Sign-ins are kept in the database, so they survive restarts. The browser holds only a
 random id, in a cookie that scripts can't read. Every API call must also carry a custom
@@ -10,9 +10,10 @@ import time
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 
+import links
 import qr
 import sigv4
-from s3_http import BUCKET_NAME, LINK_ID, Handler, S3Error, bad, iso
+from s3_http import BUCKET_NAME, Handler, S3Error, bad, iso
 
 PAGE = Path(__file__).with_name("console.html")
 POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
@@ -25,7 +26,15 @@ LINK = 30 * 60
 
 class ConsoleHandler(Handler):
     def send_error_body(self, e: S3Error) -> None:
+        if self.path.startswith(links.PATH):  # opened by a person, not by the page's script
+            return self.reply(e.status, e.message.encode(), {
+                "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", **e.headers})
         self.json({"error": e.message}, e.status)
+
+    def end_headers(self) -> None:
+        if self.server.https:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
+        super().end_headers()
 
     def json(self, value, status: int = 200, headers: dict | None = None) -> None:
         self.reply(status, json.dumps(value).encode(),
@@ -39,8 +48,9 @@ class ConsoleHandler(Handler):
         return cookie.value if cookie else ""
 
     def set_session(self, token: str, seconds: int) -> None:
+        secure = "; Secure" if self.server.https else ""
         self.json({}, headers={
-            "Set-Cookie": f"{COOKIE}={token}; Max-Age={seconds}; Path=/; HttpOnly; SameSite=Strict"})
+            "Set-Cookie": f"{COOKIE}={token}; Max-Age={seconds}; Path=/; HttpOnly; SameSite=Strict{secure}"})
 
     def form(self) -> dict:
         if self.body.left > 1 << 16:
@@ -57,6 +67,8 @@ class ConsoleHandler(Handler):
             return self.reply(200, PAGE.read_bytes(), {
                 "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": POLICY,
                 "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+        if method == "GET" and path.startswith(links.PATH):
+            return self.shared(path)
         if path.startswith("/api/") and self.headers.get("X-Local-S3") != "1":
             raise bad("Missing header", status=403)
         if (method, path) == ("POST", "/api/login"):
@@ -76,6 +88,27 @@ class ConsoleHandler(Handler):
         if not self.store.has_token(self.db, "session", self.session()):
             raise bad("Sign in again", status=401)
         function(self)
+
+    def shared(self, path: str) -> None:
+        """Send the object that a sealed link stands for."""
+        self.bucket, self.key, link = links.unseal(self.config, path)
+        if link and not self.store.is_current_link(self.db, self.bucket, self.key, link):
+            raise links.refused()
+
+        def adjust(headers: dict) -> dict:
+            headers = {k: v for k, v in headers.items() if not k.startswith("x-amz-")}
+            headers |= {"cache-control": "private, no-store", "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex"}
+            # Files share the console's address, so a stored web page must not run scripts there.
+            # Browsers won't show a sandboxed PDF, and a PDF can't act on the page's address.
+            if headers["content-type"] != "application/pdf":
+                headers["Content-Security-Policy"] = "sandbox"
+            if not link:
+                name = sigv4.enc(self.key.rsplit("/", 1)[-1])
+                headers["content-disposition"] = f"attachment; filename*=UTF-8''{name}"
+            return headers
+
+        self.send_object(None, adjust)
 
     @staticmethod
     def target(source: dict) -> tuple[str, str]:
@@ -126,20 +159,14 @@ class ConsoleHandler(Handler):
     def download(self) -> None:
         bucket, key = self.target(self.query)
         self.store.find(self.db, bucket, key)
-        name = sigv4.enc(key.rsplit("/", 1)[-1])
-        self.json({"url": self.presign(bucket, key, 60, {
-            "response-content-disposition": f"attachment; filename*=UTF-8''{name}"})})
+        self.json({"url": links.seal(self.config, bucket, key, 60)})
 
     def new_link(self) -> None:
         bucket, key = self.target(self.form())
         expires = time.time() + LINK
-        url = self.presign(bucket, key, LINK, {LINK_ID: self.store.new_link(self.db, bucket, key)})
-        self.json({"url": url, "expires": iso(expires)})
-
-    def presign(self, bucket: str, key: str, seconds: int, extra: dict) -> str:
-        host = self.headers.get("Host", "").rsplit(":", 1)[0]
-        port = self.config["endpoint"].rsplit(":", 1)[1]
-        return sigv4.presign(self.config, f"{host}:{port}", bucket, key, seconds, extra)
+        path = links.seal(self.config, bucket, key, LINK, self.store.new_link(self.db, bucket, key))
+        base = self.server.origin or f"http://{self.headers.get('Host', '')}"
+        self.json({"url": base + path, "expires": iso(expires)})
 
     def delete(self) -> None:
         self.store.delete(self.db, *self.target(self.form()))

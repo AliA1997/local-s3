@@ -32,10 +32,11 @@ there because S3 tools look for them.
 or create a bucket, and upload files or a folder (or drop them on the page). You stay
 signed in for 24 hours, even if the server restarts.
 
-**New link**, next to each file, makes a presigned link that works for 30 minutes. Each file
+**New link**, next to each file, makes an encrypted link that works for 30 minutes. Each file
 has one working link: making another, here or with the `link` command below, cancels the
 earlier one. Opening a link doesn't use it up. Presigned links that you make with an AWS SDK
-follow the usual S3 rules instead, and last until they expire.
+follow the usual S3 rules instead: they show the bucket, file name and access key ID, last until
+they expire, and work only where the S3 port can be reached.
 
 **Command line:** the bucket is created if it doesn't exist.
 
@@ -77,12 +78,62 @@ Add-Content "$env:windir\System32\drivers\etc\hosts" "`r`n127.0.0.1 qamar-s3 qam
 
 **Sign out** ends the sign-in on that device only.
 
+## Use it from outside your home
+
+[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/)
+gives the server a public `https://` address without changing the router. Install it once, with
+`winget install Cloudflare.cloudflared`. Access ends when you stop the server.
+
+**To try it**, no account needed:
+
+```powershell
+python locals3.py serve --public          # add --lan to keep the home network address too
+```
+
+It prints a random address that changes at every start; links to the old one then stop working.
+Cloudflare offers these for testing only.
+
+**With your own name**, you need a domain that is on Cloudflare (a free plan is enough). Set up once,
+with your domain in place of `example.com`, choosing it in the browser page that `login` opens:
+
+```powershell
+cloudflared tunnel login
+cloudflared tunnel create qamar-s3
+cloudflared tunnel route dns qamar-s3 qamar-s3.example.com
+```
+
+Then, every time:
+
+```powershell
+python locals3.py serve --public https://qamar-s3.example.com
+```
+
+Know this about Cloudflare:
+
+- **It can see the traffic.** HTTPS ends on its servers, so files you open and the keys you type
+  when you sign in pass through them readable.
+- **Uploads through it are limited to 100 MB per file** on the free plan. At home there is no such
+  limit, and downloads are not affected.
+
+`serve --public tailscale` uses [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) instead. It
+needs no domain and can't read the traffic, but its address ends in `.ts.net` and its speed is limited.
+Install Tailscale, sign in, and run `tailscale set --hostname=qamar-s3` first.
+
+What is reachable from outside:
+
+- **The web console**, behind the two keys. Anyone can find the address, because HTTPS
+  certificates are listed publicly, so the keys are what protects you. Don't share them.
+- **Encrypted links.** The bucket, file name and expiry are sealed with AES-256-GCM, so a link
+  reveals nothing about the file and can't be altered. **Whoever has the link can still
+  open the file** until it expires or you make a new one.
+- **Not the S3 API.** SDKs and the AWS CLI work only at home.
+
 ## If something goes wrong
 
 | Problem | What to do |
 |---|---|
 | `can't open file ... locals3.py` | You are in another folder. `cd` to the project folder first. |
-| `boto3 is not installed` | Do the one-time setup under Start. |
+| `boto3 or cryptography is not installed` | Do the one-time setup under Start. After an update, repeat its last line. |
 | `can't listen on port 9000` | The server is probably already running in another terminal. Use that one or stop it. |
 | `Port 80 is not available` | Another program uses it. Add `:9001` to the address instead. |
 | The phone can't find `qamar-s3.local` | Choose **Try another** under the QR code to use the IP address. |
@@ -90,7 +141,8 @@ Add-Content "$env:windir\System32\drivers\etc\hosts" "`r`n127.0.0.1 qamar-s3 qam
 | `qamar-s3.local` is slow on this computer | Add the `hosts` line above, or open <http://127.0.0.1:9001/>. |
 | "That QR code has expired or was already used" | Choose **Open on phone** again for a new code. |
 | The login screen is back | 24 hours have passed, or you opened a different address from the one you signed in on. |
-| A link says `AccessDenied` | It expired or was replaced. Make a new one. |
+| `it is too big for the public address` | Cloudflare refuses uploads over 100 MB. Upload it at home. |
+| A link has expired, was replaced, or is not valid | Make a new one. |
 
 ## Where the data is
 
@@ -120,7 +172,9 @@ time the server starts.
   presigned links, versioning and Object Lock. Others, such as policies, tags, encryption,
   lifecycle rules and CORS, return `NotImplemented`.
 - **Network access is off by default.** `serve --lan` opens it to other machines over
-  plain HTTP, so use it on trusted networks only. For anything wider, put HTTPS in front.
+  plain HTTP, so use it on trusted networks only. `serve --public` opens the console and links
+  to the internet over HTTPS.
+- **Stored files are not encrypted on disk.** Links and public traffic are.
 - **There is one pair of keys, with full access.** `info` shows it. To share a file, use `link`.
 - **`serve` is a foreground process.** Register it as a service if it must survive reboots.
 
@@ -142,10 +196,12 @@ Other commands: `snapshots`, `verify`, `prune`.
 | File | Purpose |
 |---|---|
 | `locals3.py` | command line, uploads, links |
-| `server.py` | configures and runs the two servers |
+| `server.py` | configures and runs the servers |
 | `s3_http.py`, `sigv4.py` | the S3 API and request signatures |
 | `store.py` | the SQLite storage |
 | `console.py`, `console.html` | the web console |
+| `links.py` | encrypted links |
+| `tunnel.py` | the public address, through Cloudflare or Tailscale |
 | `lan.py`, `qr.py` | the local network name, and QR codes for phones |
 | `vault.py` | locked backups |
 | `tests/` | `.venv\Scripts\python -m pytest`; runs against the real server |
