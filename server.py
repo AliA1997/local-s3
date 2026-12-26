@@ -27,6 +27,15 @@ def env_file(home: Path) -> Path:
     return (ROOT if home.resolve() == ROOT / ".data" else home) / ".env"
 
 
+def read_env(path: Path) -> dict:
+    values = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        name, equals, value = line.partition("=")
+        if equals and not line.lstrip().startswith("#"):
+            values[name.strip()] = value.strip().strip("\"'")
+    return values
+
+
 def load_config(home: Path, port: int = 9000) -> dict:
     """Read the store's endpoint and credentials, generating them on first use.
 
@@ -47,11 +56,7 @@ def load_config(home: Path, port: int = 9000) -> dict:
             f.writelines(f"{name}={config[field]}\n" for field, name in SETTINGS.items())
             f.write("AWS_REGION=us-east-1\n")
         old.unlink(missing_ok=True)
-    values = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        name, equals, value = line.partition("=")
-        if equals and not line.lstrip().startswith("#"):
-            values[name.strip()] = value.strip().strip("\"'")
+    values = read_env(path)
     missing = [name for name in SETTINGS.values() if not values.get(name)]
     if missing:
         raise RuntimeError(f"{path} has no value for {', '.join(missing)}")

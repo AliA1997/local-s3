@@ -400,6 +400,12 @@ def test_tunnels(monkeypatch, tmp_path):
     (tmp_path / ".cloudflared" / "cert.pem").touch()
     named = tunnel.cloudflare("https://s3.example.com", 9002)
     assert named.origin == "https://s3.example.com" and named.command[-2:] == ["run", "qamar-s3"]
+    # A tunnel made on the website: the token is found in the copied command, and kept off the command line.
+    website = tunnel.cloudflare("https://s3.example.com", 9002, "cloudflared.exe service install eyJhIjoi_-x=")
+    assert website.env["TUNNEL_TOKEN"] == "eyJhIjoi_-x=" and "eyJ" not in " ".join(website.command)
+    with pytest.raises(RuntimeError, match="starts with eyJ"):
+        tunnel.cloudflare("https://s3.example.com", 9002, "oops")
+    website.close()
     first = named.process
     first.wait()
     with pytest.raises(RuntimeError, match="could not start"):

@@ -140,7 +140,8 @@ def serve(a) -> int:
         if a.public:
             door = int(config["endpoint"].rsplit(":", 1)[1]) + 2
             public_tunnel = (tunnel.tailscale(door) if a.public == "tailscale" else
-                             tunnel.cloudflare("" if a.public == "temporary" else a.public, door))
+                             tunnel.cloudflare("" if a.public == "temporary" else a.public, door,
+                                               server.read_env(server.env_file(HOME)).get(tunnel.TOKEN, "")))
             origin = public_tunnel.origin
         with server.running(HOME, config, a.lan, web_port=80, origin=origin) as public:
             started = True

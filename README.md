@@ -93,8 +93,18 @@ python locals3.py serve --public          # add --lan to keep the home network a
 It prints a random address that changes at every start; links to the old one then stop working.
 Cloudflare offers these for testing only.
 
-**With your own name**, you need a domain that is on Cloudflare (a free plan is enough). Set up once,
-with your domain in place of `example.com`, choosing it in the browser page that `login` opens:
+**With your own name**, you need a domain that is on Cloudflare (a free plan is enough). Set up the
+tunnel once, in one of two ways.
+
+*On Cloudflare's website:* create a tunnel, and copy the token (it starts with `eyJ`) from the install
+command it shows; there is no need to run that command. Add a public hostname to the tunnel, such as
+`qamar-s3.example.com`, with service type `HTTP` and URL `127.0.0.1:9002`. Then add this line to `.env`:
+
+```
+CLOUDFLARE_TUNNEL_TOKEN=eyJ...
+```
+
+*Or in a terminal,* with your domain in place of `example.com`, choosing it in the browser page that `login` opens:
 
 ```powershell
 cloudflared tunnel login

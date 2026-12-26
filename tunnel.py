@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 NAME = "qamar-s3"
+TOKEN = "CLOUDFLARE_TUNNEL_TOKEN"  # in .env, for a tunnel made on Cloudflare's website
 SETTLE = 10  # a tunnel that stops sooner than this never worked
 WAIT = 45  # for a temporary address
 
@@ -30,13 +31,14 @@ def program(name: str, folder: str, install: str) -> str:
 class Tunnel:
     """A tunnel program as a child process, so that access ends when the server does."""
 
-    def __init__(self, origin: str, command: list[str]):
-        self.origin, self.command = origin, command
+    def __init__(self, origin: str, command: list[str], env: dict | None = None):
+        self.origin, self.command, self.env = origin, command, {**os.environ, **(env or {})}
         self.start()
 
     def start(self) -> None:
         # Its messages are shown: they may hold a page to open or say what is wrong.
-        self.process, self.began = subprocess.Popen(self.command, stdin=subprocess.DEVNULL), time.monotonic()
+        self.process, self.began = subprocess.Popen(
+            self.command, stdin=subprocess.DEVNULL, env=self.env), time.monotonic()
 
     def check(self) -> None:
         """Call now and then: restarts a tunnel that dropped, for example after an update."""
@@ -84,15 +86,28 @@ class TemporaryTunnel(Tunnel):
             raise RuntimeError("the tunnel stopped, and its address with it. Start the server again for a new one")
 
 
-def cloudflare(origin: str, port: int) -> Tunnel:
-    """The tunnel named qamar-s3 at the user's own address, or a temporary one if origin is empty."""
+def cloudflare(origin: str, port: int, token: str = "") -> Tunnel:
+    """The user's own tunnel at their address, or a temporary one if origin is empty.
+
+    With a token it is a tunnel made on Cloudflare's website, which also holds its settings;
+    otherwise it is the one that the cloudflared program made under the name qamar-s3.
+    """
     exe = program("cloudflared", "cloudflared", "Install it with: winget install Cloudflare.cloudflared")
     command = [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
     if not origin:
         return TemporaryTunnel(command)
+    if token:
+        # Cloudflare's page offers whole commands to copy, so find the token in whatever was pasted.
+        m = re.search(r"eyJ[\w+/=-]+", token)
+        if not m:
+            raise RuntimeError(f"{TOKEN} in .env is not a tunnel token; it starts with eyJ")
+        print(f"In Cloudflare, the tunnel's route for {origin} must lead to http://127.0.0.1:{port}", flush=True)
+        # Not on the command line, where other programs could read it.
+        return Tunnel(origin, [exe, "tunnel", "--no-autoupdate", "--loglevel", "warn", "run"], {"TUNNEL_TOKEN": m[0]})
     if not (Path.home() / ".cloudflared" / "cert.pem").exists():
         host = origin.removeprefix("https://")
-        raise RuntimeError(f"set up {host} once with these commands, then try again:\n"
+        raise RuntimeError(f"to use a tunnel made on Cloudflare's website, put its token in .env as {TOKEN}=...\n"
+                           f"Or set up {host} once with these commands, then try again:\n"
                            f"  cloudflared tunnel login\n  cloudflared tunnel create {NAME}\n"
                            f"  cloudflared tunnel route dns {NAME} {host}")
     return Tunnel(origin, [*command, "--loglevel", "warn", "run", NAME])
